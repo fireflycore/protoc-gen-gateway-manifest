@@ -39,7 +39,7 @@ func (o Options) matchesInvocation(files []*protogen.File) bool {
 			return true
 		}
 		for _, service := range file.Services {
-			serviceFullName := fullServiceName(protoPackage, service)
+			serviceFullName := string(service.Desc.FullName())
 			if contains(o.IncludeServices, serviceFullName) {
 				return true
 			}

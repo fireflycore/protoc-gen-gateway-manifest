@@ -2,7 +2,6 @@ package generator
 
 import (
 	"fmt"
-	"strings"
 
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/compiler/protogen"
@@ -13,7 +12,7 @@ import (
 func httpRulesForMethod(serviceFullName string, method *protogen.Method) ([]HTTPRule, error) {
 	// method.Desc.Options() 保存 protoc 解析出的 MethodOptions。
 	options := method.Desc.Options()
-	// 没有 options 或没有 google.api.http 时，表示该 method 不开放 HTTP 访问。
+	// 没有 options 或没有 google.api.http 时，表示该 method 没有 HTTP 映射。
 	if options == nil || !proto.HasExtension(options, annotations.E_Http) {
 		return []HTTPRule{}, nil
 	}
@@ -44,7 +43,10 @@ func appendHTTPRule(serviceFullName, methodName string, root *annotations.HttpRu
 	allRules := append([]*annotations.HttpRule{root}, root.AdditionalBindings...)
 	// index 是 binding 序号，0 表示主规则，方便错误上下文定位。
 	for index, rule := range allRules {
-		// convertHTTPRule 将 protobuf HttpRule 转成 manifest HTTPRule。
+		if index > 0 && len(rule.GetAdditionalBindings()) > 0 {
+			return fmt.Errorf("%s/%s: nested additional_bindings", serviceFullName, methodName)
+		}
+		// convertHTTPRule 将 protobuf HttpRule 转成 HTTPRule。
 		httpRule, err := convertHTTPRule(rule)
 		// 转换失败时带上 service/method/http index，方便定位具体 annotation。
 		if err != nil {
@@ -61,7 +63,7 @@ func appendHTTPRule(serviceFullName, methodName string, root *annotations.HttpRu
 	return nil
 }
 
-// convertHTTPRule 将 protobuf HttpRule 转换成 manifest HTTPRule。
+// convertHTTPRule 将 protobuf HttpRule 转换成 HTTPRule。
 func convertHTTPRule(rule *annotations.HttpRule) (HTTPRule, error) {
 	// nil rule 表示 descriptor 异常，不能进入 manifest。
 	if rule == nil {
@@ -77,7 +79,7 @@ func convertHTTPRule(rule *annotations.HttpRule) (HTTPRule, error) {
 	return HTTPRule{
 		// Method 是标准化后的 HTTP 方法。
 		Method: method,
-		// Path 是清理空白后的 HTTP path template。
+		// Path 是原始 HTTP path template。
 		Path: path,
 	}, nil
 }
@@ -88,28 +90,36 @@ func httpPattern(rule *annotations.HttpRule) (string, string, error) {
 	switch pattern := rule.Pattern.(type) {
 	case *annotations.HttpRule_Get:
 		// GET pattern 使用 get 字段作为 path。
-		return "GET", strings.TrimSpace(pattern.Get), nil
+		return "GET", pattern.Get, nil
 	case *annotations.HttpRule_Post:
 		// POST pattern 使用 post 字段作为 path。
-		return "POST", strings.TrimSpace(pattern.Post), nil
+		return "POST", pattern.Post, nil
 	case *annotations.HttpRule_Put:
 		// PUT pattern 使用 put 字段作为 path。
-		return "PUT", strings.TrimSpace(pattern.Put), nil
+		return "PUT", pattern.Put, nil
 	case *annotations.HttpRule_Delete:
 		// DELETE pattern 使用 delete 字段作为 path。
-		return "DELETE", strings.TrimSpace(pattern.Delete), nil
+		return "DELETE", pattern.Delete, nil
 	case *annotations.HttpRule_Patch:
 		// PATCH pattern 使用 patch 字段作为 path。
-		return "PATCH", strings.TrimSpace(pattern.Patch), nil
+		return "PATCH", pattern.Patch, nil
 	case *annotations.HttpRule_Custom:
 		// custom pattern 允许业务定义非标准 HTTP method。
 		if pattern.Custom == nil {
 			return "", "", fmt.Errorf("custom pattern is nil")
 		}
-		// custom.kind 统一转大写，path 只裁剪空白。
-		return strings.ToUpper(strings.TrimSpace(pattern.Custom.Kind)), strings.TrimSpace(pattern.Custom.Path), nil
+		// 保留原值，避免把错误的注解改写成合法映射。
+		return pattern.Custom.Kind, pattern.Custom.Path, nil
 	default:
 		// 缺少 pattern 表示 annotation 不完整。
 		return "", "", fmt.Errorf("missing http pattern")
 	}
+}
+
+// HTTPRule 是从 google.api.http 提取出的内部中间结构，不直接输出到能力文件。
+type HTTPRule struct {
+	// Method 是标准化后的 HTTP 方法。
+	Method string
+	// Path 是 HTTP path template。
+	Path string
 }

@@ -1,0 +1,1 @@
+{"version":2,"protocol":"grpc","endpoint_only":false,"methods":[{"full_method":"/shop.v1.Order/Create","idempotent":false},{"full_method":"/shop.v1.Order/Read","idempotent":true}],"http_routes":[{"http_method":"GET","path":"/orders/{id}","full_method":"/shop.v1.Order/Read"}]}

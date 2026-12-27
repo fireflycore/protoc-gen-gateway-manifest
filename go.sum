@@ -1,3 +1,5 @@
+github.com/fireflycore/go-control-contract v0.0.1 h1:f8itu2oDup2o1MpkJtNeONzyixQfOLRCAfJ4lvZ1jSw=
+github.com/fireflycore/go-control-contract v0.0.1/go.mod h1:88cP5guY2Wi1NfmprNTf/fBUCupW6er1H+MJuT5LExg=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 google.golang.org/genproto/googleapis/api v0.0.0-20260523011958-0a33c5d7ca68 h1:WVVw1Nl19li0fMX++FJ3ye1z9+S1N35QODDy5qpnaXw=

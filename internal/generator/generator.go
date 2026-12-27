@@ -1,249 +1,84 @@
 package generator
 
 import (
-	"encoding/json"
-	"fmt"
-	"sort"
-	"strings"
-
+	"github.com/fireflycore/go-control-contract/routing"
 	"google.golang.org/protobuf/compiler/protogen"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-// Generate 是 protoc 插件的主入口，负责解析参数、构建 manifest 并写出生成文件。
+// DefaultOutFile 指定聚合能力文件的默认名称。
+const DefaultOutFile = "capability.json"
+
+// Generate 聚合选中的协议文件并输出确定性能力制品。
 func Generate(plugin *protogen.Plugin) error {
-	// 先解析 protoc/buf 通过 --gateway-manifest_opt 传入的参数。
 	options, err := ParseOptions(plugin.Request.GetParameter())
-	// 参数错误必须立即返回，避免生成一个范围不符合预期的 manifest。
 	if err != nil {
 		return err
 	}
+	// Buf 可能单独为无关的依赖文件调用插件。
 	files := generatedFiles(plugin)
-	// 如果配置了 opt 前置条件，但当前调用的所有待生成文件都不属于业务服务范围（如纯依赖模块 validate/xds 等），
-	// 则直接跳过生成，避免将业务服务的有效 manifest 覆写为空。
 	if options.hasInclude() && !options.matchesInvocation(files) {
 		return nil
 	}
-	// Build 负责把 descriptor 里的 service/method/http annotation 转换为 Manifest。
-	// 若业务服务自身没有可用 route 或 method，仍然会正常生成一个合法的空 manifest。
-	manifest, err := Build(plugin, options)
-	// descriptor 或规则校验失败时直接中止本次代码生成。
+	raw, err := build(files, options)
 	if err != nil {
 		return err
 	}
-	// MarshalManifest 统一 JSON 缩进和结尾换行，避免不同调用路径输出不一致。
-	content, err := MarshalManifest(manifest)
-	// JSON 序列化失败属于结构定义或字段值异常，需要向 protoc 返回错误。
-	if err != nil {
+	// P 会追加换行，规范 JSON 不允许尾随空白。
+	if _, err = plugin.NewGeneratedFile(DefaultOutFile, "").Write(raw); err != nil {
 		return err
 	}
-	// NewGeneratedFile 声明本插件要写出的目标 manifest 文件。
-	generated := plugin.NewGeneratedFile(DefaultOutFile, "")
-	// protogen.P 会自动追加换行，所以这里先去掉 MarshalManifest 的末尾换行。
-	generated.P(strings.TrimSuffix(string(content), "\n"))
-	// 返回 nil 表示插件生成成功，protogen 会把文件内容写入 CodeGeneratorResponse。
+	plugin.NewGeneratedFile("capability.sha256", "").P(routing.Digest(raw))
 	return nil
 }
 
-// Build 把 protogen.Plugin 中的 descriptor 事实转换成稳定的 manifest 结构。
-func Build(plugin *protogen.Plugin, options Options) (Manifest, error) {
-	// 只处理 protoc/buf 明确要求本插件生成的文件，避免把依赖 proto 全量扫入结果。
-	files := generatedFiles(plugin)
-	// 初始化 manifest 顶层结构，所有切片字段显式使用空数组语义而不是 nil。
-	manifest := Manifest{
-		// Schema 是控制面识别当前文件类型的固定标识。
-		Schema: ManifestSchema,
-		// Services 保留 service/method 视图，供 sidecar-agent 注册时使用。
-		Services: []Service{},
-		// Routes 保留扁平 HTTP 路由视图，供 api-gateway 快速装载。
-		Routes: []Route{},
-	}
-
-	// routeKeys 用 method+path 去重 HTTP 路由，避免生成重复入口。
-	routeKeys := make(map[string]struct{})
-	// 按稳定顺序遍历待生成文件，保证每次生成结果可重复。
-	for _, file := range files {
-		// protoPackage 是 include 按 package 过滤时的主输入。
-		protoPackage := string(file.Desc.Package())
-		// service 也按稳定顺序遍历，避免 descriptor 原始顺序导致 diff 抖动。
-		for _, service := range sortedServices(file.Services) {
-			// serviceFullName 使用 package.service 形式，和 gRPC full method 保持一致。
-			serviceFullName := fullServiceName(protoPackage, service)
-			// 先应用 include，防止依赖服务被误写入业务服务 manifest。
-			if !options.allowsService(protoPackage, serviceFullName) {
-				continue
-			}
-			// 将单个 service 转成 manifest service 条目和它包含的 HTTP routes。
-			entry, routes, err := buildService(service, serviceFullName, options)
-			// 任一 method 的 http annotation 不合法时，整个生成都应该失败。
-			if err != nil {
-				return Manifest{}, err
-			}
-			// 如果 service 没有任何需要暴露或记录的方法，就不写入 manifest。
-			if len(entry.Methods) == 0 {
-				continue
-			}
-			// 追加扁平路由，并按 HTTP method+path 保留第一条映射。
-			appendRoutes(&manifest.Routes, routeKeys, routes)
-			// service 条目通过过滤且存在 method 后才写入顶层 services。
-			manifest.Services = append(manifest.Services, entry)
-		}
-	}
-
-	// 再次排序 services，确保不同文件遍历顺序也不会影响最终输出。
-	sortServices(manifest.Services)
-	// 每个 service 内部 methods 由 buildService 排序，这里只排序顶层 routes。
-	sortRoutes(manifest.Routes)
-	// 返回完整 manifest，调用方负责序列化或断言。
-	return manifest, nil
-}
-
-// MarshalManifest 使用固定缩进输出 JSON，保证 CI diff 和 golden test 稳定。
-func MarshalManifest(manifest Manifest) ([]byte, error) {
-	// MarshalIndent 使用两个空格缩进，便于人工 review 生成结果。
-	content, err := json.MarshalIndent(manifest, "", "  ")
-	// 序列化失败时包装上下文，方便定位是 manifest 阶段的问题。
-	if err != nil {
-		return nil, fmt.Errorf("marshal manifest: %w", err)
-	}
-	// 追加末尾换行，让生成文件符合常见文本文件约定。
-	return append(content, '\n'), nil
-}
-
-// generatedFiles 返回 protoc/buf 明确要求当前插件生成的文件。
+// generatedFiles 筛选本次插件调用实际需要生成的文件。
 func generatedFiles(plugin *protogen.Plugin) []*protogen.File {
-	// 预分配容量为所有输入文件数量，减少追加过程中的切片扩容。
-	files := make([]*protogen.File, 0, len(plugin.Files))
-	// plugin.Files 同时包含待生成文件和依赖文件，必须根据 Generate 标记过滤。
+	var files []*protogen.File
 	for _, file := range plugin.Files {
-		// file.Generate 为 true 表示该文件在 CodeGeneratorRequest.FileToGenerate 中。
 		if file.Generate {
 			files = append(files, file)
 		}
 	}
-	// 按 proto path 排序，保证生成结果不依赖 protoc 传入文件顺序。
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Desc.Path() < files[j].Desc.Path()
-	})
-	// 返回稳定排序后的待生成文件列表。
 	return files
 }
 
-// buildService 构建单个 service 的聚合视图和扁平 route 视图。
-func buildService(service *protogen.Service, serviceFullName string, options Options) (Service, []Route, error) {
-	// entry 是最终写入 manifest.services 的 service 条目。
-	entry := Service{
-		// Name 使用完整 service 名称，避免不同 package 下 service 同名冲突。
-		Name: serviceFullName,
-		// Methods 只保留完整 method 名称列表。
-		Methods: []string{},
+// build 按过滤条件构造方法及 HTTP 映射清单。
+func build(files []*protogen.File, options Options) ([]byte, error) {
+	c := routing.BuildCapability{
+		Version:      routing.Version,
+		Protocol:     "grpc",
+		EndpointOnly: options.EndpointOnly,
+		Methods:      []routing.Method{},
+		HTTPRoutes:   []routing.HTTPRoute{},
 	}
-	// routes 收集当前 service 内所有带 google.api.http 的 method 映射。
-	var routes []Route
-	// 按 method 名称排序后遍历，保证同一 service 输出稳定。
-	for _, method := range sortedMethods(service.Methods) {
-		// 从 method options 读取 google.api.http 及 additional_bindings。
-		httpRules, err := httpRulesForMethod(serviceFullName, method)
-		// annotation 类型异常或 path/method 不合法时直接失败。
-		if err != nil {
-			return Service{}, nil, err
-		}
-		// 所有 gRPC method 都进入 services.methods；是否能走 HTTP 只由 routes[] 决定。
-		methodName := string(method.Desc.Name())
-		// 只保留完整 gRPC method 名称，避免存储冗余 input/output/type 信息。
-		entry.Methods = append(entry.Methods, "/"+serviceFullName+"/"+methodName)
-		// 每条 HTTP binding 都会展开为 api-gateway 可直接消费的一条 route。
-		for _, httpRule := range httpRules {
-			routes = append(routes, buildRoute(serviceFullName, methodName, httpRule))
+	for _, file := range files {
+		for _, service := range file.Services {
+			name := string(service.Desc.FullName())
+			if !options.allowsService(string(file.Desc.Package()), name) {
+				continue
+			}
+			for _, method := range service.Methods {
+				full := "/" + name + "/" + string(method.Desc.Name())
+				opts, _ := method.Desc.Options().(*descriptorpb.MethodOptions)
+				level := opts.GetIdempotencyLevel()
+				c.Methods = append(c.Methods, routing.Method{
+					FullMethod: full,
+					Idempotent: level == descriptorpb.MethodOptions_IDEMPOTENT || level == descriptorpb.MethodOptions_NO_SIDE_EFFECTS,
+				})
+				rules, err := httpRulesForMethod(name, method)
+				if err != nil {
+					return nil, err
+				}
+				for _, rule := range rules {
+					c.HTTPRoutes = append(c.HTTPRoutes, routing.HTTPRoute{
+						Verb:       rule.Method,
+						Path:       rule.Path,
+						FullMethod: full,
+					})
+				}
+			}
 		}
 	}
-	// method 输出按名称排序，避免 additional 逻辑或 descriptor 顺序造成抖动。
-	sort.Strings(entry.Methods)
-	// 返回 service 条目和对应扁平路由。
-	return entry, routes, nil
-}
-
-// buildRoute 将单条 HTTPRule 展开成 api-gateway 可直接装载的 Route。
-func buildRoute(serviceFullName, methodName string, httpRule HTTPRule) Route {
-	// Route 是 HTTP 维度的扁平视图，运行时无需再遍历 service/method 树。
-	return Route{
-		// HTTPMethod 是网关匹配请求 method 的主键之一。
-		HTTPMethod: httpRule.Method,
-		// Path 是网关匹配请求 path template 的主键之一。
-		Path: httpRule.Path,
-		// FullMethod 是标准 gRPC 调用路径，便于运行时直接路由或打日志。
-		FullMethod: "/" + serviceFullName + "/" + methodName,
-	}
-}
-
-// appendRoutes 追加路由并按 HTTP method + path 去重。
-func appendRoutes(target *[]Route, routeKeys map[string]struct{}, routes []Route) {
-	// 逐条处理 route，便于在发现重复时跳过后续映射。
-	for _, route := range routes {
-		// HTTP method + path 是网关入口匹配的天然唯一键。
-		key := route.HTTPMethod + " " + route.Path
-		// 重复路由保留第一条，后续重复项跳过，避免业务仓库因偶发重复配置阻断生成。
-		if _, exists := routeKeys[key]; exists {
-			continue
-		}
-		// 记录当前 key 已被占用。
-		routeKeys[key] = struct{}{}
-		// 将 route 追加到目标切片。
-		*target = append(*target, route)
-	}
-}
-
-// fullServiceName 生成完整 service 名称。
-func fullServiceName(protoPackage string, service *protogen.Service) string {
-	// 没有 package 的 proto 直接使用 service 名称。
-	if protoPackage == "" {
-		return string(service.Desc.Name())
-	}
-	// 常规 proto 使用 package.service 形式。
-	return protoPackage + "." + string(service.Desc.Name())
-}
-
-// sortedServices 返回按完整 service 名称排序的副本。
-func sortedServices(services []*protogen.Service) []*protogen.Service {
-	// 复制切片，避免修改 protogen 提供的原始 service 顺序。
-	result := append([]*protogen.Service(nil), services...)
-	// 用 descriptor full name 排序，可以稳定处理同名 service 位于不同 package 的情况。
-	sort.Slice(result, func(i, j int) bool {
-		return string(result[i].Desc.FullName()) < string(result[j].Desc.FullName())
-	})
-	// 返回排序后的副本。
-	return result
-}
-
-// sortedMethods 返回按 method 名称排序的副本。
-func sortedMethods(methods []*protogen.Method) []*protogen.Method {
-	// 复制切片，避免改变 protogen 中原始 method 顺序。
-	result := append([]*protogen.Method(nil), methods...)
-	// method 名称在同一个 service 内唯一，适合作为稳定排序键。
-	sort.Slice(result, func(i, j int) bool {
-		return string(result[i].Desc.Name()) < string(result[j].Desc.Name())
-	})
-	// 返回排序后的副本。
-	return result
-}
-
-// sortServices 原地按 service 名称排序 manifest service 列表。
-func sortServices(services []Service) {
-	// service.Name 是完整名称，因此跨 package 排序也稳定。
-	sort.Slice(services, func(i, j int) bool {
-		return services[i].Name < services[j].Name
-	})
-}
-
-// sortRoutes 原地按 full method、path 和 HTTP method 排序扁平路由。
-func sortRoutes(routes []Route) {
-	// 组合排序 key 可以让 route 输出同时兼顾来源定位和稳定 diff。
-	sort.Slice(routes, func(i, j int) bool {
-		if routes[i].FullMethod != routes[j].FullMethod {
-			return routes[i].FullMethod < routes[j].FullMethod
-		}
-		if routes[i].Path != routes[j].Path {
-			return routes[i].Path < routes[j].Path
-		}
-		return routes[i].HTTPMethod < routes[j].HTTPMethod
-	})
+	return c.Marshal()
 }
