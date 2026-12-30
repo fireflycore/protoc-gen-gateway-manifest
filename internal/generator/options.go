@@ -3,12 +3,12 @@ package generator
 import (
 	"fmt"
 	"strings"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Options 描述本次生成的端点模式和筛选范围。
+// Options 描述本次生成的业务范围。
 type Options struct {
-	// 生成只提供端点的能力，不输出业务方法。
-	EndpointOnly bool
 	// 精确匹配的 Protobuf 包名。
 	IncludePackages []string
 	// 按前缀匹配的 Protobuf 包名范围。
@@ -17,7 +17,7 @@ type Options struct {
 	IncludeServices []string
 }
 
-// ParseOptions 只接受业务筛选条件与纯端点声明。
+// ParseOptions 只接受业务筛选条件与 Go 文件路径模式。
 func ParseOptions(parameter string) (Options, error) {
 	var o Options
 	if parameter == "" {
@@ -29,7 +29,7 @@ func ParseOptions(parameter string) (Options, error) {
 		"include_service":        &o.IncludeServices,
 	}
 	var last string
-	endpointSet := false
+	pathSet := false
 	for _, token := range strings.Split(parameter, ",") {
 		key, value, ok := strings.Cut(strings.TrimSpace(token), "=")
 		if !ok {
@@ -48,8 +48,12 @@ func ParseOptions(parameter string) (Options, error) {
 		if list := lists[key]; list != nil {
 			for _, item := range strings.Split(strings.ReplaceAll(value, ";", "|"), "|") {
 				item = strings.TrimSpace(item)
-				if item == "" {
-					return Options{}, fmt.Errorf("empty %s filter", key)
+				name := item
+				if key == "include_package_prefix" {
+					name = strings.TrimSuffix(name, ".")
+				}
+				if !protoreflect.FullName(name).IsValid() {
+					return Options{}, fmt.Errorf("invalid %s filter %q", key, item)
 				}
 				*list = append(*list, item)
 			}
@@ -57,14 +61,10 @@ func ParseOptions(parameter string) (Options, error) {
 			continue
 		}
 		last = ""
-		if key != "endpoint_only" {
-			return Options{}, fmt.Errorf("unknown option %q", key)
+		if key != "paths" || value != "source_relative" || pathSet {
+			return Options{}, fmt.Errorf("unknown or duplicate option %q", token)
 		}
-		if endpointSet || (value != "true" && value != "false") {
-			return Options{}, fmt.Errorf("invalid or duplicate endpoint_only option")
-		}
-		endpointSet = true
-		o.EndpointOnly = value == "true"
+		pathSet = true
 	}
 	return o, nil
 }

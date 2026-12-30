@@ -12,9 +12,9 @@ func main() {
 	options := protogen.Options{}
 	// Run 会从 stdin 读取 protoc/buf 传入的请求，并把回调返回的生成结果写回 stdout。
 	options.Run(func(plugin *protogen.Plugin) error {
-		// 插件只读取 descriptor，不生成语言绑定代码；声明 proto3 optional 支持可避免 Buf 对 optional 字段告警。
+		// 声明 proto3 optional 支持可避免 Buf 对 optional 字段告警。
 		plugin.SupportedFeatures = uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)
-		// 将 protoc 解析出的文件描述符交给 generator，由它生成稳定的 v2 capability。
+		// 将 protoc 解析出的文件描述符交给 generator，由它生成与 Go 消息同包的静态方法表。
 		return generator.Generate(plugin)
 	})
 }

@@ -1,13 +1,13 @@
 package generator
 
 import (
-	"bytes"
-	"os"
+	"go/parser"
+	"go/token"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/fireflycore/go-control-contract/routing"
+	"github.com/fireflycore/go-control-contract/descriptor"
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/compiler/protogen"
 	"google.golang.org/protobuf/proto"
@@ -40,7 +40,7 @@ func TestParseOptionsRejectsRemovedCompatibilityKeys(t *testing.T) {
 		"module_ref=main",
 		"descriptor_sha256=abc",
 		"generated_at=2026-05-23T00:00:00Z",
-		"paths=source_relative",
+		"paths=other",
 		"exclude_package=acme.user.v1",
 		"exclude_package_prefix=acme.user.",
 		"exclude_service=acme.user.v1.UserService",
@@ -164,17 +164,6 @@ func secureFile() *descriptorpb.FileDescriptorProto {
 	)
 }
 
-// duplicateRouteFile 构造重复 HTTP 路由测试文件。
-func duplicateRouteFile() *descriptorpb.FileDescriptorProto {
-	// 返回 acme.dup.v1 的 FileDescriptorProto。
-	return protoFile("acme/dup/v1/dup.proto", "acme.dup.v1",
-		// FirstService 声明 GET /v1/dup。
-		service("FirstService", method("Get", httpGet("/v1/dup"))),
-		// SecondService 声明相同 GET /v1/dup，用于触发重复路由检测。
-		service("SecondService", method("Get", httpGet("/v1/dup"))),
-	)
-}
-
 // protoFile 构造最小可用 FileDescriptorProto。
 func protoFile(name, pkg string, services ...*descriptorpb.ServiceDescriptorProto) *descriptorpb.FileDescriptorProto {
 	// 测试 fixture 让每个 package 自带 Request/Response，避免不同文件之间产生无关依赖。
@@ -273,74 +262,58 @@ func httpPost(path, body string, additional ...*annotations.HttpRule) *annotatio
 	}
 }
 
-func generate(t *testing.T, opts string, files ...*descriptorpb.FileDescriptorProto) []byte {
+func generate(t *testing.T, opts string, files ...*descriptorpb.FileDescriptorProto) map[string]string {
 	t.Helper()
 	p := testPlugin(t, opts, files...)
 	if err := Generate(p); err != nil {
 		t.Fatal(err)
 	}
 	r := p.Response()
-	if len(r.File) != 2 || r.File[0].GetName() != "capability.json" || r.File[1].GetName() != "capability.sha256" {
-		t.Fatal(r)
+	if r.GetError() != "" {
+		t.Fatal(r.GetError())
 	}
-	raw := []byte(r.File[0].GetContent())
-	if r.File[1].GetContent() != routing.Digest(raw)+"\n" {
-		t.Fatal("wrong digest")
-	}
-	return raw
-}
-
-func TestCanonicalArtifacts(t *testing.T) {
-	read := method("Read", httpGet("/orders/{id}"))
-	read.Options.IdempotencyLevel = descriptorpb.MethodOptions_NO_SIDE_EFFECTS.Enum()
-	for name, file := range map[string]*descriptorpb.FileDescriptorProto{
-		"orders": protoFile("orders.proto", "shop.v1", service("Order", read, method("Create", nil))),
-		"authz":  protoFile("authz.proto", "auth.v1", service("Empty")),
-	} {
-		opts := ""
-		if name == "authz" {
-			opts = "endpoint_only=true"
+	out := map[string]string{}
+	for _, f := range r.File {
+		if !strings.HasSuffix(f.GetName(), ".gateway.manifest.pb.go") {
+			t.Fatal(f.GetName())
 		}
-		want, err := os.ReadFile("testdata/" + name + ".json")
-		if err != nil {
+		if _, err := parser.ParseFile(token.NewFileSet(), f.GetName(), f.GetContent(), 0); err != nil {
 			t.Fatal(err)
 		}
-		if got := generate(t, opts, file); !bytes.Equal(got, want) {
-			t.Fatalf("%s: %s", name, got)
-		}
+		out[f.GetName()] = f.GetContent()
 	}
+	return out
 }
 
-func TestAggregateAndFilter(t *testing.T) {
+func TestCompiledMethods(t *testing.T) {
 	files := []*descriptorpb.FileDescriptorProto{appTypeFile(), appCategoryFile(), authFile(), userFile(), configFile(), secureFile()}
-	files[0].Service[0].Method[2].Options.IdempotencyLevel = descriptorpb.MethodOptions_IDEMPOTENT.Enum()
-	opts := "include_package_prefix=acme.app."
+	files[0].Service[0].Method[2].ServerStreaming = proto.Bool(true)
+	idx, err := descriptor.Parse(&descriptorpb.FileDescriptorSet{File: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := "paths=source_relative,include_package_prefix=acme.app."
 	got := generate(t, opts, files...)
-	if !bytes.Equal(got, generate(t, opts, files[1], files[0])) {
-		t.Fatal("dependency leak or unstable order")
+	name := "acme/app/type/v1/type.gateway.manifest.pb.go"
+	code := got[name]
+	if len(got) != 2 || code == "" || code != generate(t, opts, files[0])[name] {
+		t.Fatal(got)
 	}
-	c, err := routing.ParseBuildCapability(got)
-	if err != nil || len(c.Methods) != 4 || len(c.HTTPRoutes) != 4 {
-		t.Fatal(c, err)
+	for _, want := range []string{"/v1/app/type/create-preview", "/v1/app/type", "ServerStream: true", idx["/acme.app.type.v1.AppTypeService/InternalOnly"].Signature} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("missing %s in %s", want, code)
+		}
 	}
-	for _, m := range c.Methods {
-		if m.Idempotent != strings.HasSuffix(m.FullMethod, "/InternalOnly") {
-			t.Fatal(m)
-		}
-		for _, r := range c.HTTPRoutes {
-			if r.FullMethod == m.FullMethod && m.Idempotent {
-				t.Fatal("undeclared mapping")
-			}
-		}
+	if strings.Count(code, "manifest.Register(") != 3 || strings.Count(code, "Verb:") != 3 {
+		t.Fatal(code)
 	}
 	for _, filter := range []string{"include_service=acme.auth.v1.AuthService", "include_package=acme.auth.v1"} {
-		p := testPlugin(t, filter, userFile())
-		if err := Generate(p); err != nil || len(p.Response().File) != 0 {
-			t.Fatal("unmatched invocation", err)
-		}
-		if !bytes.Equal(generate(t, filter, files...), generate(t, "", authFile())) {
+		if len(generate(t, filter, files...)) != 1 || len(generate(t, filter, userFile())) != 0 {
 			t.Fatal(filter)
 		}
+	}
+	if len(generate(t, "include_package=demo", protoFile("data.proto", "demo", service("Empty")))) != 0 {
+		t.Fatal("message-only file generated code")
 	}
 }
 
@@ -356,22 +329,64 @@ func TestRejectInvalidInput(t *testing.T) {
 		}
 	}
 	for _, file := range []*descriptorpb.FileDescriptorProto{
-		duplicateRouteFile(), protoFile("empty.proto", "demo", service("Empty")),
 		protoFile("a.proto", "demo", service("S", method("M", httpGet("/x/{id}", httpGet("/x/{other}"))))),
 		protoFile("a.proto", "demo", service("S", method("M", httpGet("/x", httpGet("/y", httpGet("/z")))))),
 		protoFile("a.proto", "demo", service("S", method("M", httpGet(" /x")))),
 	} {
-		if err := Generate(testPlugin(t, "", file)); err == nil {
+		if err := Generate(testPlugin(t, "include_package=demo", file)); err == nil {
 			t.Fatal(file)
 		}
 	}
-	if err := Generate(testPlugin(t, "endpoint_only=true", appTypeFile())); err == nil {
-		t.Fatal("hidden methods")
+	if err := Generate(testPlugin(t, "paths=source_relative", appTypeFile())); err == nil {
+		t.Fatal("generation without an explicit service scope succeeded")
 	}
-	p := testPlugin(t, "", appTypeFile())
-	s := p.Files[0].Services[0]
-	s.Methods = append(s.Methods, s.Methods[2])
-	if err := Generate(p); err == nil {
-		t.Fatal("duplicate method")
+}
+
+func TestAppExcludesPermissionClient(t *testing.T) {
+	files := []*descriptorpb.FileDescriptorProto{
+		appTypeFile(),
+		protoFile("acme/permission/authorization/v1/api.proto", "acme.permission.authorization.v1", service("Permission", method("Check", nil))),
+		protoFile("acme/app/user/permission/v1/api.proto", "acme.app.user.permission.v1", service("AppPermission", method("Get", nil))),
+		protoFile("acme/application/v1/api.proto", "acme.application.v1", service("Other", method("Get", nil))),
+	}
+	for _, prefix := range []string{"acme.app", "acme.app."} {
+		got := generate(t, "paths=source_relative,include_package_prefix="+prefix, files...)
+		if len(got) != 2 || got["acme/app/user/permission/v1/api.gateway.manifest.pb.go"] == "" || got["acme/app/type/v1/type.gateway.manifest.pb.go"] == "" {
+			t.Fatal(got)
+		}
+	}
+}
+
+// 依赖包的消息需要参与签名计算，依赖包的服务不能进入 App 清单。
+func TestAppUsesPermissionMessageWithoutClaimingRPC(t *testing.T) {
+	permission := protoFile("permission.proto", "acme.permission.v1",
+		service("PermissionService", method("Check", httpGet("/v1/permission/check"))))
+	app := protoFile("app.proto", "acme.app.v1",
+		service("AppService", method("Authorize", httpPost("/v1/app/authorize", "*"))))
+	app.Dependency = []string{permission.GetName()}
+	app.Service[0].Method[0].InputType = proto.String(".acme.permission.v1.Request")
+
+	files := []*descriptorpb.FileDescriptorProto{permission, app}
+	idx, err := descriptor.Parse(&descriptorpb.FileDescriptorSet{File: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := generate(t, "paths=source_relative,include_package_prefix=acme.app.", files...)
+	code := got["app.gateway.manifest.pb.go"]
+	const path = "/acme.app.v1.AppService/Authorize"
+	if len(got) != 1 || !strings.Contains(code, path) || !strings.Contains(code, idx[path].Signature) ||
+		strings.Contains(code, "PermissionService") || strings.Contains(code, "/v1/permission/check") {
+		t.Fatal(got)
+	}
+}
+
+func TestIncludeServiceWithinSharedFile(t *testing.T) {
+	file := protoFile("shared.proto", "acme.shared.v1",
+		service("AppService", method("Get", nil)),
+		service("PermissionService", method("Check", nil)))
+	got := generate(t, "paths=source_relative,include_service=acme.shared.v1.AppService", file)
+	code := got["shared.gateway.manifest.pb.go"]
+	if !strings.Contains(code, "/acme.shared.v1.AppService/Get") || strings.Contains(code, "PermissionService") {
+		t.Fatal(got)
 	}
 }

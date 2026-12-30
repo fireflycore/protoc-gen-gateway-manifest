@@ -1,39 +1,50 @@
 # protoc-gen-gateway-manifest
 
-从 `v0.1.0` 开始，插件使用 v2 能力协议。二进制名沿用原名，产物改为 `capability.json` 和 `capability.sha256`。依赖旧版 `gateway.manifest.json` 的工程须按部署范围一起迁移。
+在业务仓执行 `buf generate` 时，为本服务的 RPC 生成同包 Go 源码。部署只需要服务二进制。无需分发 JSON、摘要文件或在启动时读取协议。
 
-```bash
-go install github.com/fireflycore/protoc-gen-gateway-manifest/cmd/protoc-gen-gateway-manifest@v0.1.0
-```
+## 按服务选择协议
 
-## 本机构建
-
-使用 Go 1.27.3 和 `github.com/fireflycore/go-control-contract v0.0.1`。
-
-```bash
-go test -race ./...
-go build -o protoc-gen-gateway-manifest ./cmd/protoc-gen-gateway-manifest
-```
-
-将本次构建的插件加入构建进程的 PATH。使用 CLI 的 release.lock 核对生成器版本。每次聚合生成一对文件。以下为 Buf v2 本地插件配置。
+App 需要调用 Permission 和 Auth，仍将它们列入 Buf 的 `inputs.types`，让 Go 插件生成客户端。仅给本插件设置业务包范围。
 
 ```yaml
-version: v2
 plugins:
   - local: protoc-gen-gateway-manifest
     out: dep/protobuf/gen
-    strategy: all
-    opt:
-      - include_package=shop.v1
+    opt: paths=source_relative,include_package_prefix=acme.app.
+  - remote: buf.build/grpc/go
+    out: dep/protobuf/gen
+    opt: paths=source_relative
+  - remote: buf.build/protocolbuffers/go
+    out: dep/protobuf/gen
+    opt: paths=source_relative
 ```
 
-## 输入与产物
+将安装目录加入 PATH，确认构建机使用同一版本。
 
-- 插件从 Proto 生成 gRPC 构建能力，拒绝 `app_id`、`service_name`、`protocol`、`dns`、`logical_port` 参数。服务身份由发布工具读取目标环境配置后绑定。
-- 默认读取本次请求的 `file_to_generate`。可用 `include_package`、`include_package_prefix`、`include_service` 限定范围，任一匹配即可。使用 `strategy: all` 聚合同一输入。独立依赖调用未命中时不写文件。每次使用干净输出目录，检查两份文件都已生成，避免复用旧产物。
-- 保留全部选中方法的 FullMethod。只有 protobuf 的 `option idempotency_level = IDEMPOTENT;` 或 `NO_SIDE_EFFECTS` 才声明幂等。默认值为 false。幂等声明不启用重试。
-- `google.api.http` 主映射和一层 `additional_bindings` 展开为 HTTP 方法、路径和精确目标。当前契约仅接受简单静态段和单段 `{id}` 参数。嵌套绑定、重复方法、重复入口、只改参数名的同形入口均报错。请求体、响应体和转码仍需由入口配套的 descriptor 校验。映射本身不授予权限。
-- 无业务方法时需另加 `endpoint_only=true`。存在方法时同时指定该标记会失败。纯端点也要交付同样的两份文件。
-- JSON 使用公共契约的紧凑排序编码，没有尾部换行。独立摘要文件为小写十六进制 SHA-256 加换行。该摘要用于复核构建文件。SDK 登记使用发布清单中绑定身份后的 `capability_digest`，由受控部署独立提供。
+```bash
+go install github.com/fireflycore/protoc-gen-gateway-manifest/cmd/protoc-gen-gateway-manifest@v0.1.1
+```
 
-服务构建不发布 namespace descriptor，也不写 Consul。固定的[订单](internal/generator/testdata/orders.json)与[纯端点](internal/generator/testdata/authz.json)样本用于核对 SDK 和发布工具。
+插件使用与 Go 绑定一致的 go_package 或 Buf managed 配置。至少指定一个筛选条件，多项取并集。
+
+| 参数 | 作用 |
+| --- | --- |
+| `include_package_prefix=acme.app.` | 按包段匹配 App 及其子包，保留 `acme.app.user.permission.v1`，排除 `acme.permission.*`、`acme.application.*` |
+| `include_package=acme.app.v1` | 只选指定包 |
+| `include_service=acme.app.v1.AppService` | 多个服务共用同一包时精确选取服务 |
+
+每份含命中 RPC 的源文件生成一份 `*.gateway.manifest.pb.go`。未命中的文件、纯消息文件和空服务不产生清单。每个方法保存 FullMethod、协议签名、流方向、HTTP 主映射和 `additional_bindings`。无 HTTP 注解时只生成 RPC。生成结果仅依赖协议，无 AppId、地址、域名或权限。
+
+## 登记和更新
+
+生成代码在包初始化时把静态声明加入 `go-control-contract/manifest`。SDK 在 gRPC 注册完成后，按 `GetServiceInfo()` 选择实际方法，和进程的服务身份一起登记。标准健康检查跳过。声明缺失或流方向不一致时启动报错，请检查包筛选并重新生成。
+
+首次开发、业务协议或生成配置变化后执行 `make generate`。日常 `make run` 直接运行已有 Go 代码。配套版本的 SDK 和公共契约需支持静态登记。旧插件生成的 capability 文件无法替代这些 Go 文件。
+
+## 验证
+
+```bash
+go test -race -count=1 ./...
+go vet ./...
+go build ./...
+```
